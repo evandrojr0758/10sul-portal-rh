@@ -1792,6 +1792,162 @@ def tela_apuracao_gratificacao():
             nome_arq=f"GRATIFICACAO_{empresa_rel}_{meses_g[mes_g-1].upper()}_{ano_g}.xlsx"
             st.download_button("⬇️ Baixar relatório para Contabilidade", data=st.session_state[chave_rel], file_name=nome_arq, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"baixar_rel_{ano_g}_{mes_g}_{empresa_rel}")
 
+def _dna_normalizar_chave_importacao(valor):
+    import unicodedata
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    return re.sub(r"[^A-Z0-9]", "", texto.upper())
+
+
+def _dna_ler_planilha_importacao(conteudo, ano, mes, colaboradores):
+    """Lê a aba Dados do Excel oficial e prepara a importação sem gravar no banco."""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(BytesIO(conteudo), data_only=True, read_only=True)
+    try:
+        nome_aba = "Dados" if "Dados" in wb.sheetnames else "DNA" if "DNA" in wb.sheetnames else None
+        if not nome_aba:
+            raise ValueError("A planilha precisa ter a aba Dados ou DNA.")
+        ws = wb[nome_aba]
+        linhas = ws.iter_rows(values_only=True)
+        cabecalho = next(linhas, None)
+        if not cabecalho:
+            raise ValueError("A planilha está vazia.")
+        pos = {
+            _dna_normalizar_chave_importacao(valor): indice
+            for indice, valor in enumerate(cabecalho)
+            if valor is not None
+        }
+        if "COLABORADOR" not in pos:
+            raise ValueError("Não encontrei a coluna COLABORADOR.")
+        pos_destra = pos.get("DESTRA")
+        pos_qtd = pos.get("QUANTIDADE")
+        pos_dna = pos.get("DNA")
+        pos_comp = pos.get("COMPETENCIA")
+        if pos_qtd is None and pos_dna is None:
+            raise ValueError("A planilha precisa ter a coluna QUANTIDADE ou DNA.")
+
+        def _valor_celula(row, coluna):
+            return row[coluna] if coluna is not None and coluna < len(row) else None
+
+        def _quantidade(valor):
+            if valor is None or pd.isna(valor):
+                return 0
+            if isinstance(valor, (int, float)):
+                numero = float(valor)
+                if numero < 0 or not numero.is_integer():
+                    raise ValueError(f"Quantidade de DNA inválida: {valor}.")
+                return int(numero)
+            texto = str(valor).strip()
+            if not texto:
+                return 0
+            if re.fullmatch(r"(?i)X+", texto):
+                return len(texto)
+            if re.fullmatch(r"\d+(?:[.,]0+)?", texto):
+                numero = float(texto.replace(",", "."))
+                if numero < 0 or not numero.is_integer():
+                    raise ValueError(f"Quantidade de DNA inválida: {valor}.")
+                return int(numero)
+            raise ValueError(f"Valor de DNA inválido na planilha: {valor}.")
+
+        por_nome = {}
+        por_destra = {}
+        for colaborador in colaboradores:
+            cid = int(colaborador["id"])
+            chave_nome = _dna_normalizar_chave_importacao(_nome_colaborador(colaborador))
+            if chave_nome:
+                por_nome.setdefault(chave_nome, []).append(colaborador)
+            chave_destra = _dna_normalizar_chave_importacao(colaborador.get("destra"))
+            if chave_destra:
+                por_destra.setdefault(chave_destra, []).append(colaborador)
+
+        registros = []
+        sem_vinculo = []
+        competencias = set()
+        nomes_origem = set()
+        ids_vinculados = set()
+        for numero_linha, row in enumerate(linhas, start=2):
+            nome = str(_valor_celula(row, pos["COLABORADOR"]) or "").strip()
+            if not nome:
+                continue
+            chave_nome = _dna_normalizar_chave_importacao(nome)
+            if chave_nome in nomes_origem:
+                raise ValueError(f"O nome {nome} aparece mais de uma vez na planilha.")
+            nomes_origem.add(chave_nome)
+
+            destra = str(_valor_celula(row, pos_destra) or "").strip()
+            if re.fullmatch(r"\d+\.0", destra):
+                destra = destra[:-2]
+            quantidade = _quantidade(_valor_celula(row, pos_qtd if pos_qtd is not None else pos_dna))
+
+            competencia = f"{int(ano):04d}-{int(mes):02d}-01"
+            valor_comp = _valor_celula(row, pos_comp)
+            if pos_comp is not None and valor_comp is not None and str(valor_comp).strip():
+                data_comp = pd.to_datetime(valor_comp, errors="coerce")
+                if pd.isna(data_comp):
+                    raise ValueError(f"Competência inválida na linha {numero_linha}.")
+                competencia = data_comp.date().replace(day=1).isoformat()
+            competencias.add(competencia)
+
+            candidatos_nome = por_nome.get(chave_nome, [])
+            chave_destra = _dna_normalizar_chave_importacao(destra)
+            candidatos_destra = por_destra.get(chave_destra, []) if chave_destra else []
+            colaborador = None
+            motivo = ""
+            if len(candidatos_nome) > 1 or len(candidatos_destra) > 1:
+                motivo = "Há mais de um colaborador com este nome ou código DESTRA."
+            elif candidatos_nome and candidatos_destra and int(candidatos_nome[0]["id"]) != int(candidatos_destra[0]["id"]):
+                motivo = "O nome e o código DESTRA apontam para pessoas diferentes."
+            elif candidatos_destra:
+                colaborador = candidatos_destra[0]
+            elif candidatos_nome:
+                colaborador = candidatos_nome[0]
+            else:
+                motivo = "Não encontrei este colaborador no cadastro."
+
+            registro = {
+                "linha": numero_linha,
+                "nome_planilha": nome,
+                "destra": destra,
+                "quantidade": quantidade,
+                "competencia": competencia,
+            }
+            if colaborador:
+                cid = int(colaborador["id"])
+                if cid in ids_vinculados:
+                    raise ValueError(f"Mais de uma linha foi vinculada a {_nome_colaborador(colaborador)}.")
+                ids_vinculados.add(cid)
+                registro.update({
+                    "colaborador_id": cid,
+                    "nome_cadastro": _nome_colaborador(colaborador),
+                    "vinculo": "DESTRA" if candidatos_destra else "Nome",
+                })
+                registros.append(registro)
+            else:
+                registro["motivo"] = motivo
+                sem_vinculo.append(registro)
+
+        if not nomes_origem:
+            raise ValueError("A planilha não contém linhas de colaboradores.")
+        if len(competencias) != 1:
+            raise ValueError("A planilha precisa conter uma única competência.")
+        competencia_arquivo = next(iter(competencias))
+        competencia_selecionada = f"{int(ano):04d}-{int(mes):02d}-01"
+        if competencia_arquivo != competencia_selecionada:
+            raise ValueError(
+                f"A planilha é da competência {competencia_arquivo[5:7]}/{competencia_arquivo[:4]}. "
+                f"Selecione essa competência no portal antes de importar."
+            )
+        return {
+            "aba": nome_aba,
+            "competencia": competencia_arquivo,
+            "registros": registros,
+            "sem_vinculo": sem_vinculo,
+        }
+    finally:
+        wb.close()
+
+
 def tela_dna_seguranca():
     st.title("🦺 Portal da Segurança do Trabalho")
     usr=st.session_state.get("usuario_logado") or {}
@@ -1951,6 +2107,151 @@ def tela_dna_seguranca():
             use_container_width=True,
             key=f"dna_excel_{periodo}",
         )
+
+    with st.expander("📤 Importar planilha de DNA", expanded=False):
+        _msg_importacao_key = f"dna_import_msg_{periodo}"
+        _msg_importacao = st.session_state.pop(_msg_importacao_key, None)
+        if _msg_importacao:
+            st.success(_msg_importacao)
+        _arquivo_dna = st.file_uploader(
+            "Selecione a planilha Excel de DNA",
+            type=["xlsx"],
+            key=f"dna_import_upload_{periodo}",
+            help="Use a aba Dados com DESTRA, COLABORADOR, QUANTIDADE e COMPETENCIA; também aceitamos a aba DNA com X.",
+        )
+        _rascunho_dna_nao_salvo = False
+        _base_dna_por_nome = {}
+        for _, _r_base_dna in df_banco.iterrows():
+            _valor_base_dna = pd.to_numeric(_r_base_dna.get("DNA"), errors="coerce")
+            _base_dna_por_nome[str(_r_base_dna["COLABORADOR"])] = (
+                0 if pd.isna(_valor_base_dna) else int(_valor_base_dna)
+            )
+        for _, _r_draft in draft.iterrows():
+            _nome_draft = str(_r_draft.get("COLABORADOR") or "")
+            try:
+                _qtd_draft = int(pd.to_numeric(_r_draft.get("DNA"), errors="coerce") or 0)
+            except Exception:
+                _qtd_draft = 0
+            if _qtd_draft != _base_dna_por_nome.get(_nome_draft, 0):
+                _rascunho_dna_nao_salvo = True
+                break
+        if _rascunho_dna_nao_salvo:
+            st.warning("Salve ou descarte as alterações manuais da tela antes de importar a planilha.")
+        if not pode:
+            st.info("A competência está fechada. Desbloqueie a edição com autorização do RH/Administrador para importar.")
+        if _arquivo_dna is not None:
+            try:
+                _previa_dna = _dna_ler_planilha_importacao(
+                    _arquivo_dna.getvalue(), int(ano_d), mes_d, colabs
+                )
+            except Exception as _erro_previa_dna:
+                st.error(f"Não foi possível ler a planilha: {_erro_previa_dna}")
+                _previa_dna = None
+            if _previa_dna:
+                _registros_dna_importar = list(_previa_dna["registros"])
+                _sem_vinculo_dna = list(_previa_dna["sem_vinculo"])
+                st.caption(
+                    f"Aba {_previa_dna['aba']} • Competência "
+                    f"{_previa_dna['competencia'][5:7]}/{_previa_dna['competencia'][:4]} • "
+                    f"{len(_registros_dna_importar) + len(_sem_vinculo_dna)} linhas."
+                )
+                _linhas_previa_dna = [
+                    {
+                        "DESTRA": _r.get("destra", ""),
+                        "COLABORADOR NA PLANILHA": _r["nome_planilha"],
+                        "DNA": _r["quantidade"],
+                        "VÍNCULO": _r.get("nome_cadastro", "Pendente"),
+                    }
+                    for _r in _registros_dna_importar + _sem_vinculo_dna
+                ]
+                st.dataframe(
+                    pd.DataFrame(_linhas_previa_dna),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(360, 44 + 35 * len(_linhas_previa_dna)),
+                )
+                _labels_colaborador_dna = {}
+                for _c_dna in colabs:
+                    _id_c = int(_c_dna["id"])
+                    _rotulo_c = f"{_nome_colaborador(_c_dna)} · ID {_id_c}"
+                    _labels_colaborador_dna[_rotulo_c] = _id_c
+                _ignorados_dna = []
+                if _sem_vinculo_dna:
+                    st.warning(
+                        f"{len(_sem_vinculo_dna)} linha(s) não tiveram correspondência automática. "
+                        "Vincule cada pessoa manualmente ou deixe como Ignorar; as ignoradas não serão alteradas."
+                    )
+                    _rotulo_por_id_dna = {v: k for k, v in _labels_colaborador_dna.items()}
+                    for _idx_dna, _item_dna in enumerate(_sem_vinculo_dna):
+                        _opcoes_vinculo_dna = ["— Ignorar —"] + list(_labels_colaborador_dna)
+                        _escolha_vinculo_dna = st.selectbox(
+                            f"Vincular {_item_dna['nome_planilha']} "
+                            f"(DESTRA {_item_dna.get('destra') or 'sem código'})",
+                            _opcoes_vinculo_dna,
+                            key=f"dna_import_vinculo_{periodo}_{_idx_dna}",
+                        )
+                        if _escolha_vinculo_dna != "— Ignorar —":
+                            _item_vinculado = dict(_item_dna)
+                            _item_vinculado["colaborador_id"] = _labels_colaborador_dna[_escolha_vinculo_dna]
+                            _item_vinculado["nome_cadastro"] = _escolha_vinculo_dna
+                            _item_vinculado["vinculo"] = "Manual"
+                            _registros_dna_importar.append(_item_vinculado)
+                        else:
+                            _ignorados_dna.append(_item_dna)
+                _ids_importacao_dna = [int(_r["colaborador_id"]) for _r in _registros_dna_importar]
+                _duplicados_importacao_dna = sorted({
+                    _cid for _cid in _ids_importacao_dna if _ids_importacao_dna.count(_cid) > 1
+                })
+                if _duplicados_importacao_dna:
+                    st.error("A planilha vincula mais de uma linha à mesma pessoa. Corrija os vínculos antes de importar.")
+                if _registros_dna_importar:
+                    st.info(
+                        f"A importação substituirá a quantidade de DNA apenas dos "
+                        f"{len(_registros_dna_importar)} colaboradores vinculados nesta competência. "
+                        "Os demais registros serão mantidos."
+                    )
+                _pode_importar_dna = (
+                    pode and not _rascunho_dna_nao_salvo and bool(_registros_dna_importar)
+                    and not _duplicados_importacao_dna
+                )
+                if st.button(
+                    f"✅ Confirmar importação de {len(_registros_dna_importar)} colaborador(es)",
+                    type="primary",
+                    key=f"dna_import_confirmar_{periodo}",
+                    disabled=not _pode_importar_dna,
+                    use_container_width=True,
+                ):
+                    try:
+                        _usuario_importacao = str(usr.get("nome") or usr.get("usuario") or "SEGURANÇA").strip().upper()
+                        _agora_importacao = datetime.now().isoformat(timespec="seconds")
+                        _payload_dna = [
+                            {
+                                "colaborador_id": int(_r["colaborador_id"]),
+                                "competencia": _previa_dna["competencia"],
+                                "quantidade": int(_r["quantidade"]),
+                                "atualizado_por": _usuario_importacao,
+                                "atualizado_em": _agora_importacao,
+                            }
+                            for _r in _registros_dna_importar
+                        ]
+                        sb(
+                            "POST",
+                            "rh_dna_mensal",
+                            "on_conflict=colaborador_id,competencia",
+                            _payload_dna,
+                            "resolution=merge-duplicates,return=minimal",
+                        )
+                        st.session_state.pop(draft_key, None)
+                        st.session_state.pop(fp_key, None)
+                        st.session_state[nonce_key] = int(st.session_state.get(nonce_key, 0)) + 1
+                        _qtd_ignorados = len(_ignorados_dna)
+                        st.session_state[_msg_importacao_key] = (
+                            f"Importação concluída: {len(_payload_dna)} colaborador(es) atualizado(s). "
+                            f"{_qtd_ignorados} linha(s) sem vínculo foram mantidas sem alteração."
+                        )
+                        st.rerun()
+                    except Exception as _erro_importacao_dna:
+                        st.error(f"Não foi possível importar a planilha: {_erro_importacao_dna}")
 
     if st.session_state.get(filtro_key, False):
         st.markdown(f"### 📋 Pendências de DNA — {meses[mes_d-1]} / {int(ano_d)}")
